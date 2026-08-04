@@ -1,0 +1,609 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements. See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.
+#
+# Licensed under the Apache License, Version 2.0.
+#
+# Ambiente local para estudos.
+# Não utilize esta configuração diretamente em produção.
+
+---
+x-airflow-common:
+  &airflow-common
+
+  # Em vez da imagem padrão, será utilizado o Dockerfile
+  # localizado na mesma pasta deste docker-compose.yaml.
+  build:
+    context: .
+    args:
+      AIRFLOW_IMAGE_NAME: ${AIRFLOW_IMAGE_NAME:-apache/airflow:3.3.0}
+
+  env_file:
+    - ${ENV_FILE_PATH:-.env}
+
+  environment:
+    &airflow-common-env
+
+    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+
+    AIRFLOW__CORE__AUTH_MANAGER: >-
+      airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: >-
+      postgresql+psycopg2://airflow:airflow@postgres/airflow
+
+    AIRFLOW__CELERY__RESULT_BACKEND: >-
+      db+postgresql+psycopg2://airflow:airflow@postgres/airflow
+
+    AIRFLOW__CELERY__BROKER_URL: redis://:@redis:6379/0
+
+    AIRFLOW__CORE__FERNET_KEY: ${FERNET_KEY}
+
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: >-
+      http://airflow-apiserver:8080/execution/
+
+    AIRFLOW__API_AUTH__JWT_SECRET: >-
+      ${AIRFLOW__API_AUTH__JWT_SECRET:-airflow_jwt_secret}
+
+    AIRFLOW__API_AUTH__JWT_ISSUER: >-
+      ${AIRFLOW__API_AUTH__JWT_ISSUER:-airflow}
+
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+
+    S3_ENDPOINT: http://minio:9000
+    S3_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+    S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    S3_BUCKET: orders
+
+    AIRFLOW_CONN_SPARK_DEFAULT: >-
+      {"conn_type": "spark",
+       "host": "spark://spark-master",
+       "port": 7077,
+       "extra": {"deploy-mode": "client", "spark-binary": "spark-submit"}}
+
+    AIRFLOW_CONFIG: /opt/airflow/config/airflow.cfg
+
+    # Use apenas para testes rápidos.
+    # As dependências do Spark serão instaladas pelo Dockerfile.
+    _PIP_ADDITIONAL_REQUIREMENTS: >-
+      ${_PIP_ADDITIONAL_REQUIREMENTS:-}
+
+  volumes:
+    # DAGs do Airflow
+    - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
+
+    # Logs
+    - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
+
+    # Configuração
+    - ${AIRFLOW_PROJ_DIR:-.}/config:/opt/airflow/config
+
+    # Plugins
+    - ${AIRFLOW_PROJ_DIR:-.}/plugins:/opt/airflow/plugins
+
+    # Staging local da Landing. A Bronze é persistida no MinIO/S3.
+    - ${AIRFLOW_PROJ_DIR:-.}/data:/opt/airflow/data
+
+    # Jobs PySpark
+    - ${AIRFLOW_PROJ_DIR:-.}/spark:/opt/airflow/spark
+
+    # Cache dos pacotes Maven/Ivy usados pelo spark-submit.
+    - spark-ivy-cache:/home/airflow/.ivy2.5.2
+
+  user: "${AIRFLOW_UID:-50000}:0"
+
+  depends_on:
+    &airflow-common-depends-on
+
+    redis:
+      condition: service_healthy
+
+    postgres:
+      condition: service_healthy
+
+
+services:
+
+  # ==========================================================
+  # MinIO
+  # S3 local usado para armazenar a camada Bronze.
+  # API: http://localhost:9000 | Console: http://localhost:9001
+  # ==========================================================
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    restart: always
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    entrypoint: >-
+      /bin/sh -c '
+      until mc alias set local http://minio:9000
+      "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"; do sleep 2; done;
+      mc mb --ignore-existing local/orders;
+      mc cp --recursive /seed/ local/orders/landing/;
+      '
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}/data/orders/landing:/seed:ro
+
+  # ==========================================================
+  # PostgreSQL
+  # Armazena metadados do Airflow
+  # ==========================================================
+  postgres:
+    image: postgres:16
+
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        - CMD
+        - pg_isready
+        - -U
+        - airflow
+      interval: 10s
+      retries: 5
+      start_period: 5s
+
+    restart: always
+
+
+  # ==========================================================
+  # Redis
+  # Broker utilizado pelo CeleryExecutor
+  # ==========================================================
+  redis:
+    image: redis:7.2-bookworm
+
+    expose:
+      - "6379"
+
+    healthcheck:
+      test:
+        - CMD
+        - redis-cli
+        - ping
+      interval: 10s
+      timeout: 30s
+      retries: 50
+      start_period: 30s
+
+    restart: always
+
+
+  # ==========================================================
+  # Airflow API Server
+  # Interface web disponível em localhost:8080
+  # ==========================================================
+  airflow-apiserver:
+    <<: *airflow-common
+
+    command: api-server
+
+    ports:
+      - "8080:8080"
+
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - --fail
+        - http://localhost:8080/api/v2/monitor/health
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+    restart: always
+
+    depends_on:
+      <<: *airflow-common-depends-on
+
+      airflow-init:
+        condition: service_completed_successfully
+
+
+  # ==========================================================
+  # Airflow Scheduler
+  # Agenda e distribui as tasks
+  # ==========================================================
+  airflow-scheduler:
+    <<: *airflow-common
+
+    command: scheduler
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          airflow jobs check
+          --job-type SchedulerJob
+          --hostname "$${HOSTNAME}"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+    restart: always
+
+    depends_on:
+      <<: *airflow-common-depends-on
+
+      airflow-init:
+        condition: service_completed_successfully
+
+
+  # ==========================================================
+  # DAG Processor
+  # Analisa os arquivos Python da pasta dags
+  # ==========================================================
+  airflow-dag-processor:
+    <<: *airflow-common
+
+    command: dag-processor
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          airflow jobs check
+          --job-type DagProcessorJob
+          --hostname "$${HOSTNAME}"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+    restart: always
+
+    depends_on:
+      <<: *airflow-common-depends-on
+
+      airflow-init:
+        condition: service_completed_successfully
+
+
+  # ==========================================================
+  # Airflow Worker
+  #
+  # As tasks são executadas aqui.
+  # O spark-submit também será executado neste container.
+  # ==========================================================
+  airflow-worker:
+    <<: *airflow-common
+
+    command: celery worker
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          celery
+          --app airflow.providers.celery.executors.celery_executor.app
+          inspect ping
+          -d "celery@$${HOSTNAME}"
+          ||
+          celery
+          --app airflow.executors.celery_executor.app
+          inspect ping
+          -d "celery@$${HOSTNAME}"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+    environment:
+      <<: *airflow-common-env
+
+      # Encerramento correto dos workers Celery
+      DUMB_INIT_SETSID: "0"
+
+      # Configurações úteis para Spark local
+      PYSPARK_PYTHON: python
+      PYSPARK_DRIVER_PYTHON: python
+
+    restart: always
+
+    depends_on:
+      <<: *airflow-common-depends-on
+
+      airflow-apiserver:
+        condition: service_healthy
+
+      airflow-init:
+        condition: service_completed_successfully
+
+
+  # ==========================================================
+  # Airflow Triggerer
+  # Utilizado por operadores deferrable
+  # ==========================================================
+  airflow-triggerer:
+    <<: *airflow-common
+
+    command: triggerer
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          airflow jobs check
+          --job-type TriggererJob
+          --hostname "$${HOSTNAME}"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+    restart: always
+
+    depends_on:
+      <<: *airflow-common-depends-on
+
+      airflow-init:
+        condition: service_completed_successfully
+
+
+  # ==========================================================
+  # Inicialização do Airflow
+  # ==========================================================
+  airflow-init:
+    <<: *airflow-common
+
+    entrypoint: /bin/bash
+
+    command:
+      - -c
+      - |
+        if [[ -z "${AIRFLOW_UID}" ]]; then
+          echo
+          echo "WARNING: AIRFLOW_UID não foi configurado."
+          echo "Utilizando o UID atual."
+          echo
+
+          export AIRFLOW_UID=$$(id -u)
+        fi
+
+        one_meg=1048576
+
+        mem_available=$$((
+          $$(getconf _PHYS_PAGES) *
+          $$(getconf PAGE_SIZE) /
+          one_meg
+        ))
+
+        cpus_available=$$(grep -cE 'cpu[0-9]+' /proc/stat)
+
+        disk_available=$$(df / | tail -1 | awk '{print $$4}')
+
+        warning_resources="false"
+
+        if (( mem_available < 4000 )); then
+          echo
+          echo "WARNING: menos de 4 GB disponíveis para o Docker."
+          echo "Memória encontrada: $${mem_available} MB"
+          echo
+
+          warning_resources="true"
+        fi
+
+        if (( cpus_available < 2 )); then
+          echo
+          echo "WARNING: menos de 2 CPUs disponíveis."
+          echo "CPUs encontradas: $${cpus_available}"
+          echo
+
+          warning_resources="true"
+        fi
+
+        if (( disk_available < one_meg * 10 )); then
+          echo
+          echo "WARNING: menos de 10 GB de espaço disponível."
+          echo
+
+          warning_resources="true"
+        fi
+
+        if [[ "$${warning_resources}" == "true" ]]; then
+          echo
+          echo "O Airflow e o Spark podem apresentar lentidão."
+          echo
+        fi
+
+        echo
+        echo "Criando diretórios necessários..."
+        echo
+
+        mkdir -v -p \
+          /home/airflow/.ivy2.5.2 \
+          /opt/airflow/logs \
+          /opt/airflow/dags \
+          /opt/airflow/plugins \
+          /opt/airflow/config \
+          /opt/airflow/data \
+          /opt/airflow/helpers \
+          /opt/airflow/spark \
+          /opt/airflow/spark/jobs
+
+        echo
+        echo "Versão do Airflow:"
+        echo
+
+        /entrypoint airflow version
+
+        echo
+        echo "Versão do Java:"
+        echo
+
+        java -version || true
+
+        echo
+        echo "Versão do Spark:"
+        echo
+
+        spark-submit --version || true
+
+        echo
+        echo "Criando arquivo padrão de configuração..."
+        echo
+
+        /entrypoint airflow config list >/dev/null
+
+        echo
+        echo "Alterando permissões..."
+        echo
+
+        chown -R "${AIRFLOW_UID:-50000}:0" /opt/airflow/
+        chown -R "${AIRFLOW_UID:-50000}:0" /home/airflow/.ivy2.5.2
+
+        echo
+        echo "Inicialização concluída."
+        echo
+
+    environment:
+      <<: *airflow-common-env
+
+      _AIRFLOW_DB_MIGRATE: "true"
+
+      _AIRFLOW_WWW_USER_CREATE: "true"
+
+      _AIRFLOW_WWW_USER_USERNAME: >-
+        ${_AIRFLOW_WWW_USER_USERNAME:-airflow}
+
+      _AIRFLOW_WWW_USER_PASSWORD: >-
+        ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
+
+      _PIP_ADDITIONAL_REQUIREMENTS: ""
+
+    user: "0:0"
+
+
+  # ==========================================================
+  # Airflow CLI
+  # ==========================================================
+  airflow-cli:
+    <<: *airflow-common
+
+    profiles:
+      - debug
+
+    environment:
+      <<: *airflow-common-env
+      CONNECTION_CHECK_MAX_COUNT: "0"
+
+    command:
+      - bash
+      - -c
+      - airflow
+
+    depends_on:
+      <<: *airflow-common-depends-on
+
+
+  # ==========================================================
+  # Flower
+  # Interface para acompanhar workers Celery
+  #
+  # Para iniciar:
+  # docker compose --profile flower up -d
+  # ==========================================================
+  flower:
+    <<: *airflow-common
+
+    command: celery flower
+
+    profiles:
+      - flower
+
+    ports:
+      - "5555:5555"
+
+    healthcheck:
+      test:
+        - CMD
+        - curl
+        - --fail
+        - http://localhost:5555/
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+    restart: always
+
+    depends_on:
+      <<: *airflow-common-depends-on
+
+      airflow-init:
+        condition: service_completed_successfully
+
+# ==========================================================
+  # Spark Master
+  # Coordena o cluster standalone. UI em localhost:8081.
+  # ==========================================================
+  spark-master:
+    image: apache/spark:4.2.0
+    container_name: spark-master
+    command: >-
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.master.Master
+      --host spark-master
+      --port 7077
+      --webui-port 8080
+    ports:
+      - "7077:7077"   # porta de submissão: spark://spark-master:7077
+      - "8081:8080"   # UI do master (8080 já é do airflow-apiserver)
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}/data:/opt/airflow/data
+      - ${AIRFLOW_PROJ_DIR:-.}/spark:/opt/airflow/spark
+    restart: always
+
+  # ==========================================================
+  # Spark Worker
+  # Executa os jobs. Escale com:
+  #   docker compose up -d --scale spark-worker=2
+  # ==========================================================
+  spark-worker:
+    image: apache/spark:4.2.0
+    command: >-
+      /opt/spark/bin/spark-class
+      org.apache.spark.deploy.worker.Worker
+      spark://spark-master:7077
+    environment:
+      SPARK_WORKER_CORES: "4"
+      SPARK_WORKER_MEMORY: "4g"
+    depends_on:
+      - spark-master
+    volumes:
+      - ${AIRFLOW_PROJ_DIR:-.}/data:/opt/airflow/data
+      - ${AIRFLOW_PROJ_DIR:-.}/spark:/opt/airflow/spark
+    restart: always
+
+volumes:
+  postgres-db-volume:
+  minio-data:
+  spark-ivy-cache:

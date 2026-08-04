@@ -1,0 +1,59 @@
+# Segredos e configurações locais
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Airflow: estado e arquivos gerados em runtime
+airflow/logs/
+airflow/data/
+airflow/config/airflow.cfg
+airflow/airflow.db
+airflow/webserver_config.py
+airflow/standalone_admin_password.txt
+
+# Spark e Hadoop
+.ivy2/
+spark-warehouse/
+metastore_db/
+derby.log
+*.crc
+_SUCCESS
+_temporary/
+
+# Dados locais e artefatos de processamento
+data/
+*.parquet
+*.snappy
+
+# IDEs e editores
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+*~
+
+# Sistema operacional
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Arquivos temporários
+tmp/
+temp/
+*.tmp
+*.log
+
+report.md
