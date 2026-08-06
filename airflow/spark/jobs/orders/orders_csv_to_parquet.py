@@ -9,13 +9,12 @@ import logging
 import os
 import sys
 from contextlib import contextmanager
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import input_file_name, regexp_extract, regexp_replace
 from pyspark.sql.types import StructType
 
 
@@ -505,28 +504,13 @@ def main() -> None:
                 )
                 return indice, arquivo_csv, caminho
 
-            with medir_etapa(
-                "download_e_materializacao_s3",
-                total_arquivos=total_arquivos,
-                workers=min(MAX_PARALLEL_FILES, total_arquivos),
-            ):
-                with ThreadPoolExecutor(
-                    max_workers=min(MAX_PARALLEL_FILES, total_arquivos),
-                    thread_name_prefix="s3-download",
-                ) as executor:
-                    arquivos_locais = list(
-                        executor.map(
-                            materializar,
-                            enumerate(arquivos_csv, start=1),
-                        )
-                    )
-
-            grupos = {}
-            for indice, arquivo_csv, caminho_csv_temporario in arquivos_locais:
+            def processar_e_enviar(resultado):
+                indice, arquivo_csv, caminho_csv_temporario = resultado
+                inicio_processamento = perf_counter()
                 inicio_preparacao = perf_counter()
                 identificador = arquivo_csv.identifier
                 logger.info(
-                    "[%s/%s] Iniciando CSV: %s",
+                    "[%s/%s] Conversão/upload iniciado: %s",
                     indice,
                     total_arquivos,
                     identificador,
@@ -610,27 +594,6 @@ def main() -> None:
                     schema_canonico.simpleString(),
                 )
 
-                chave_grupo = (
-                    schema_leitura.json(),
-                    schema_canonico.json(),
-                )
-                grupo = grupos.setdefault(
-                    chave_grupo,
-                    {
-                        "schema_leitura": schema_leitura,
-                        "schema_canonico": schema_canonico,
-                        "caminhos": [],
-                    },
-                )
-                grupo["caminhos"].append(
-                    str(caminho_csv_temporario)
-                )
-                logger.info(
-                    "[%s/%s] Arquivo preparado: %s",
-                    indice,
-                    total_arquivos,
-                    identificador,
-                )
                 logger.info(
                     "[TEMPO] Validação concluída | arquivo=%s "
                     "layout=%s duracao_segundos=%.3f",
@@ -638,21 +601,16 @@ def main() -> None:
                     versao_layout,
                     perf_counter() - inicio_preparacao,
                 )
-
-            dataframes = []
-            with medir_etapa(
-                "criar_dataframes_agrupados",
-                total_grupos=len(grupos),
-            ):
-                for numero_grupo, grupo in enumerate(
-                    grupos.values(), start=1
+                sessao_spark = spark.newSession()
+                sessao_spark.conf.set(
+                    "spark.sql.session.timeZone", "UTC"
+                )
+                with medir_etapa(
+                    "criar_dataframe",
+                    arquivo=identificador,
                 ):
-                    inicio_grupo = perf_counter()
-                    schema_leitura = grupo["schema_leitura"]
-                    schema_canonico = grupo["schema_canonico"]
-                    colunas_canonicas = obter_colunas_schema(schema_canonico)
                     dataframe = (
-                        spark.read
+                        sessao_spark.read
                         .schema(schema_leitura)
                         .option("header", "true")
                         .option("enforceSchema", "true")
@@ -662,70 +620,81 @@ def main() -> None:
                             "timestampFormat",
                             "yyyy-MM-dd'T'HH:mm:ssX",
                         )
-                        .csv(grupo["caminhos"])
+                        .csv(str(caminho_csv_temporario))
+                        .select(*colunas_canonicas)
                     )
 
-                # Reorganiza o DataFrame para a ordem oficial
-                # do schema canônico.
-                    dataframe = dataframe.select(
-                        *colunas_canonicas
-                    )
-
-                    dataframe = dataframe.withColumn(
-                        "source_file",
-                        regexp_replace(
-                            regexp_extract(
-                                input_file_name(),
-                                r"([^/]+)\.csv$",
-                                1,
-                            ),
-                            r"^\d{4}_",
-                            "",
-                        ),
-                    )
-                    dataframes.append(dataframe)
-                    logger.info(
-                        "[TEMPO] Grupo preparado | grupo=%s "
-                        "arquivos=%s duracao_segundos=%.3f",
-                        numero_grupo,
-                        len(grupo["caminhos"]),
-                        perf_counter() - inicio_grupo,
-                    )
-
-            with medir_etapa(
-                "unir_dataframes",
-                total_dataframes=len(dataframes),
-            ):
-                dataframe_consolidado = dataframes[0]
-                for dataframe in dataframes[1:]:
-                    dataframe_consolidado = (
-                        dataframe_consolidado.unionByName(
-                            dataframe,
-                            allowMissingColumns=True,
-                        )
-                    )
-
-            with medir_etapa("ajustar_particoes", particoes=4):
-                dataframe_consolidado = dataframe_consolidado.coalesce(4)
-            logger.info(
-                "Gravando lote consolidado em %s",
-                BRONZE_URI,
-            )
-            with medir_etapa(
-                "gravar_e_commit_parquet_s3",
-                destino=BRONZE_URI,
-                modo="overwrite",
-                particoes=4,
-            ):
-                (
-                    dataframe_consolidado.write
-                    .mode("overwrite")
-                    .partitionBy("source_file")
-                    .option("compression", "snappy")
-                    .parquet(BRONZE_URI)
+                nome_dataset = Path(
+                    obter_nome_csv_seguro(identificador)
+                ).stem
+                destino = (
+                    f"{BRONZE_URI}/source_file={nome_dataset}"
                 )
+                with medir_etapa(
+                    "upload_parquet_s3",
+                    arquivo=identificador,
+                    destino=destino,
+                ):
+                    (
+                        dataframe.write
+                        .mode("overwrite")
+                        .option("compression", "snappy")
+                        .parquet(destino)
+                    )
+                logger.info(
+                    "[%s/%s] Conversão/upload concluído: %s",
+                    indice,
+                    total_arquivos,
+                    identificador,
+                )
+                logger.info(
+                    "[TEMPO] Arquivo concluído | arquivo=%s "
+                    "duracao_total_segundos=%.3f",
+                    identificador,
+                    perf_counter() - inicio_processamento,
+                )
+                return identificador
+
+            workers = min(MAX_PARALLEL_FILES, total_arquivos)
+            with medir_etapa(
+                "pipeline_paralelo_completo",
+                total_arquivos=total_arquivos,
+                download_workers=workers,
+                upload_workers=workers,
+            ):
+                with ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="s3-download",
+                ) as download_executor, ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="spark-upload",
+                ) as upload_executor:
+                    downloads = {
+                        download_executor.submit(
+                            materializar,
+                            item,
+                        ): item[1].identifier
+                        for item in enumerate(arquivos_csv, start=1)
+                    }
+                    uploads = []
+                    for download_pronto in as_completed(downloads):
+                        resultado = download_pronto.result()
+                        logger.info(
+                            "Download pronto; enviando para pool Spark: %s",
+                            resultado[1].identifier,
+                        )
+                        uploads.append(
+                            upload_executor.submit(
+                                processar_e_enviar,
+                                resultado,
+                            )
+                        )
+
+                    for upload_pronto in as_completed(uploads):
+                        upload_pronto.result()
+
             logger.info(
-                "Lote consolidado gravado com sucesso em %s",
+                "Todos os arquivos foram convertidos e enviados para %s",
                 BRONZE_URI,
             )
 

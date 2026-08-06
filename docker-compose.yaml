@@ -566,7 +566,12 @@ services:
   # Coordena o cluster standalone. UI em localhost:8081.
   # ==========================================================
   spark-master:
-    image: apache/spark:4.2.0
+    image: projeto-1-spark-s3:4.2.0
+    build:
+      context: .
+      target: spark-runtime
+      args:
+        SPARK_IMAGE_NAME: ${SPARK_IMAGE_NAME:-apache/spark:4.2.0}
     container_name: spark-master
     command: >-
       /opt/spark/bin/spark-class
@@ -588,14 +593,19 @@ services:
   #   docker compose up -d --scale spark-worker=2
   # ==========================================================
   spark-worker:
-    image: apache/spark:4.2.0
+    image: projeto-1-spark-s3:4.2.0
+    build:
+      context: .
+      target: spark-runtime
+      args:
+        SPARK_IMAGE_NAME: ${SPARK_IMAGE_NAME:-apache/spark:4.2.0}
     command: >-
       /opt/spark/bin/spark-class
       org.apache.spark.deploy.worker.Worker
       spark://spark-master:7077
     environment:
-      SPARK_WORKER_CORES: "4"
-      SPARK_WORKER_MEMORY: "4g"
+      SPARK_WORKER_CORES: "1"
+      SPARK_WORKER_MEMORY: "2g"
     depends_on:
       - spark-master
     volumes:
